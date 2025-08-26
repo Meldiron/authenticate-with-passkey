@@ -1,57 +1,137 @@
 import {
-  getStaticFile,
-  throwIfMissing
-} from './utils.js';
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse,
+} from '@simplewebauthn/server';
 import AppwriteService from './appwrite.js';
-import * as SimpleWebAuthnServer from '@simplewebauthn/server';
-import * as SimpleWebAuthnServerHelpers from '@simplewebauthn/server/helpers';
+import { throwIfMissing, getStaticFile } from './utils.js';
 
-export default async ({ req, res, log }) => {
-  throwIfMissing(process.env, [
-    'APPWRITE_API_KEY',
-    'ALLOWED_HOSTNAME'
-  ]);
+const rpName = 'Passkey Demo';
+const rpID =
+  process.env.APPWRITE_FUNCTION_API_ENDPOINT?.replace(/^https?:\/\//, '').split(
+    '/'
+  )[0] || 'localhost';
+const origin =
+  process.env.APPWRITE_FUNCTION_API_ENDPOINT?.split('/v1')[0] ||
+  `https://${rpID}`;
 
-  const corsHeaders = {
-    'Access-Control-Allow-Origin': 'https://' + process.env.ALLOWED_HOSTNAME,
-    'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Origin, Content-Type'
-  };
+// CORS configuration
+const allowedOrigins = [
+  'https://www.whisperrnote.space',
+  'https://whisperrnote.space',
+  'https://9000-firebase-whisperrnote-1753547106435.cluster-fbfjltn375c6wqxlhoehbz44sk.cloudworkstations.dev'
+];
 
+const getCorsHeaders = (requestOrigin) => ({
+  'Access-Control-Allow-Origin': allowedOrigins.includes(requestOrigin) ? requestOrigin : allowedOrigins[0],
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Appwrite-Project',
+  'Access-Control-Allow-Credentials': 'true'
+});
+
+export default async ({ req, res, log, error }) => {
   const appwrite = new AppwriteService();
+  const corsHeaders = getCorsHeaders(req.headers.origin);
 
-  if (req.method === 'OPTIONS') {
-    return res.send('', 200, corsHeaders);
-  }
-
-  if (req.path === '/' && req.method === 'GET') {
-    return res.send(getStaticFile('index.html'), 200, {
-      'Content-Type': 'text/html; charset=utf-8',
-      ...corsHeaders
-    });
-  }
-
-  if (req.path === '/v1/challenges' && req.method === 'POST') {
-    try {
-      throwIfMissing(req.body, ['email']);
-    } catch (error) {
-      log(error);
-      return res.send('Please provide email.', 400, corsHeaders);
+  try {
+    // Handle CORS preflight requests
+    if (req.method === 'OPTIONS') {
+      return res.json({}, 200, corsHeaders);
     }
 
-    const user = await appwrite.prepareUser(req.body.email);
-
-    const credential = await appwrite.getCredential(user.$id);
-    if (credential) {
-      return res.send('You already have passkey. Please sign in.', 400, corsHeaders);
+    if (req.method === 'GET' && req.path === '/') {
+      return res.text(getStaticFile('index.html'), 200, {
+        'Content-Type': 'text/html',
+        ...corsHeaders
+      });
     }
 
-    const options = await SimpleWebAuthnServer.generateRegistrationOptions({
-      rpName: 'Passkeys Demo (Appwrite)',
-      rpID: process.env.ALLOWED_HOSTNAME,
+    if (req.path === '/ping') {
+      return res.text('Pong', 200, corsHeaders);
+    }
+
+    // New unified endpoint for function executions
+    if (req.method === 'POST' && req.path === '/') {
+      const body = JSON.parse(req.body || '{}');
+      const { action } = body;
+
+      switch (action) {
+        case 'register-start':
+          return await handleRegistrationStart(req, res, appwrite, log, error, corsHeaders, body);
+        case 'register-finish':
+          return await handleRegistrationFinish(req, res, appwrite, log, error, corsHeaders, body);
+        case 'auth-start':
+          return await handleAuthenticationStart(req, res, appwrite, log, error, corsHeaders, body);
+        case 'auth-finish':
+          return await handleAuthenticationFinish(req, res, appwrite, log, error, corsHeaders, body);
+        default:
+          return res.json({ error: 'Invalid action' }, 400, corsHeaders);
+      }
+    }
+
+    // Legacy HTTP endpoints (keep for backward compatibility)
+    if (req.method === 'POST' && req.path === '/register/begin') {
+      return await handleRegistrationStart(req, res, appwrite, log, error, corsHeaders);
+    }
+
+    if (req.method === 'POST' && req.path === '/register/complete') {
+      return await handleRegistrationFinish(req, res, appwrite, log, error, corsHeaders);
+    }
+
+    if (req.method === 'POST' && req.path === '/authenticate/begin') {
+      return await handleAuthenticationStart(req, res, appwrite, log, error, corsHeaders);
+    }
+
+    if (req.method === 'POST' && req.path === '/authenticate/complete') {
+      return await handleAuthenticationFinish(req, res, appwrite, log, error, corsHeaders);
+    }
+
+    if (req.method === 'POST' && req.path === '/v1/challenges') {
+      return await handleRegistrationStart(req, res, appwrite, log, error, corsHeaders);
+    }
+
+    if (req.method === 'PUT' && req.path === '/v1/challenges') {
+      return await handleRegistrationFinish(req, res, appwrite, log, error, corsHeaders);
+    }
+
+    if (req.method === 'POST' && req.path === '/v1/tokens') {
+      return await handleAuthenticationStart(req, res, appwrite, log, error, corsHeaders);
+    }
+
+    if (req.method === 'PUT' && req.path === '/v1/tokens') {
+      return await handleAuthenticationFinish(req, res, appwrite, log, error, corsHeaders);
+    }
+
+    return res.json({ 
+      error: 'Endpoint not found',
+      availableEndpoints: [
+        'POST /register/begin',
+        'POST /register/complete', 
+        'POST /authenticate/begin',
+        'POST /authenticate/complete',
+        'GET /ping'
+      ]
+    }, 404, corsHeaders);
+  } catch (err) {
+    error('Unexpected error: ' + err.message);
+    return res.json({ error: 'Internal server error' }, 500, corsHeaders);
+  }
+};
+
+async function handleRegistrationStart(req, res, appwrite, _, error, corsHeaders, bodyData = null) {
+  try {
+    const body = bodyData || JSON.parse(req.body || '{}');
+    throwIfMissing(body, ['email']);
+
+    const user = await appwrite.prepareUser(body.email);
+
+    const options = await generateRegistrationOptions({
+      rpName,
+      rpID,
       userID: user.$id,
-      userName: req.body.email,
-      userDisplayName: req.body.email,
+      userName: user.email,
+      userDisplayName: user.email,
       attestationType: 'none',
       authenticatorSelection: {
         residentKey: 'preferred',
@@ -60,158 +140,134 @@ export default async ({ req, res, log }) => {
       },
     });
 
-    const challenge = await appwrite.createChallenge(user.$id, options.challenge);
+    const challenge = await appwrite.createChallenge(
+      user.$id,
+      options.challenge
+    );
 
     return res.json({
+      options,
       challengeId: challenge.$id,
-      options
     }, 200, corsHeaders);
+  } catch (err) {
+    error('Registration start error: ' + err.message);
+    return res.json({ error: err.message }, 400, corsHeaders);
   }
+}
 
-  if (req.path === '/v1/challenges' && req.method === 'PUT') {
-    try {
-      throwIfMissing(req.body, ['challengeId', 'registration']);
-    } catch (error) {
-      log(error);
-      return res.send('Please provide challengeId and registration.', 400, corsHeaders);
-    }
+async function handleRegistrationFinish(req, res, appwrite, _, error, corsHeaders, bodyData = null) {
+  try {
+    const body = bodyData || JSON.parse(req.body || '{}');
+    throwIfMissing(body, ['challengeId', 'registration']);
 
-    const { challengeId, registration } = req.body;
+    const challenge = await appwrite.getChallenge(body.challengeId);
 
-    let challenge;
+    const verification = await verifyRegistrationResponse({
+      response: body.registration,
+      expectedChallenge: challenge.token,
+      expectedOrigin: origin,
+      expectedRPID: rpID,
+    });
 
-    try {
-      challenge = await appwrite.getChallenge(challengeId);
-    } catch (error) {
-      log(error);
-      return res.send('Challenge not found. Please start over.', 400, corsHeaders);
-    }
-
-    let verification;
-    try {
-      verification = await SimpleWebAuthnServer.verifyRegistrationResponse({
-        response: registration,
-        expectedChallenge: challenge.token,
-        expectedOrigin: 'https://' + process.env.ALLOWED_HOSTNAME,
-        expectedRPID: process.env.ALLOWED_HOSTNAME
-      });
-    } catch (error) {
-      log(error);
-      return res.send('Could not finish registration process.', 400, corsHeaders);
-    }
-
-    const { verified, registrationInfo } = verification;
-
-    if (!verified) {
-      log(verification);
-      return res.send('Incorrect passkey.', 500, corsHeaders);
+    if (!verification.verified || !verification.registrationInfo) {
+      throw new Error('Registration verification failed');
     }
 
     await appwrite.createCredentials(challenge.userId, {
-      credentialID: SimpleWebAuthnServerHelpers.isoUint8Array.toHex(registrationInfo.credentialID),
-      credentialPublicKey: SimpleWebAuthnServerHelpers.isoUint8Array.toHex(registrationInfo.credentialPublicKey),
-      counter: registrationInfo.counter,
-      credentialDeviceType: registrationInfo.credentialDeviceType,
-      credentialBackedUp: registrationInfo.credentialBackedUp,
-      transports: registration.response.transports
+      id: Array.from(verification.registrationInfo.credential.id),
+      publicKey: Array.from(verification.registrationInfo.credentialPublicKey),
+      counter: verification.registrationInfo.counter,
     });
-    await appwrite.deleteChallenge(challenge.$id);
 
-    return res.send('OK', 200, corsHeaders);
+    await appwrite.deleteChallenge(body.challengeId);
+
+    return res.json({ success: true }, 200, corsHeaders);
+  } catch (err) {
+    error('Registration finish error: ' + err.message);
+    return res.json({ error: err.message }, 400, corsHeaders);
   }
+}
 
-  if (req.path === '/v1/tokens' && req.method === 'POST') {
-    try {
-      throwIfMissing(req.body, ['email']);
-    } catch (error) {
-      log(error);
-      return res.send('Please provide email.', 400, corsHeaders);
-    }
+async function handleAuthenticationStart(req, res, appwrite, _, error, corsHeaders, bodyData = null) {
+  try {
+    const body = bodyData || JSON.parse(req.body || '{}');
+    throwIfMissing(body, ['email']);
 
-    const user = await appwrite.prepareUser(req.body.email);
-
+    const user = await appwrite.prepareUser(body.email);
     const credential = await appwrite.getCredential(user.$id);
-    if(!credential) {
-      return res.send('You do not have passkey yet. Please sign up.', 400, corsHeaders);
+
+    if (!credential) {
+      throw new Error('No credentials found for this user');
     }
 
-    const authenticator = JSON.parse(credential.credentials);
+    const credentialData = JSON.parse(credential.credentials);
 
-    const options = await SimpleWebAuthnServer.generateAuthenticationOptions({
-      rpID: process.env.ALLOWED_HOSTNAME,
+    const options = await generateAuthenticationOptions({
+      rpID,
+      allowCredentials: [
+        {
+          id: new Uint8Array(credentialData.id),
+          type: 'public-key',
+          transports: ['internal', 'hybrid'],
+        },
+      ],
       userVerification: 'preferred',
-      allowCredentials: [{
-        id: SimpleWebAuthnServerHelpers.isoUint8Array.fromHex(authenticator.credentialID),
-        type: 'public-key',
-        transports: authenticator.transports
-      }]
     });
 
-    const challenge = await appwrite.createChallenge(user.$id, options.challenge);
+    const challenge = await appwrite.createChallenge(
+      user.$id,
+      options.challenge
+    );
 
     return res.json({
+      options,
       challengeId: challenge.$id,
-      options
     }, 200, corsHeaders);
+  } catch (err) {
+    error('Authentication start error: ' + err.message);
+    return res.json({ error: err.message }, 400, corsHeaders);
   }
+}
 
-  if (req.path === '/v1/tokens' && req.method === 'PUT') {
-    try {
-      throwIfMissing(req.body, ['challengeId', 'authentication']);
-    } catch (error) {
-      log(error);
-      return res.send('Please provide challengeId and authentication.', 400, corsHeaders);
-    }
+async function handleAuthenticationFinish(req, res, appwrite, _, error, corsHeaders, bodyData = null) {
+  try {
+    const body = bodyData || JSON.parse(req.body || '{}');
+    throwIfMissing(body, ['challengeId', 'authentication']);
 
-    const { challengeId, authentication } = req.body;
-
-    let challenge;
-    try {
-      challenge = await appwrite.getChallenge(challengeId);
-    } catch (error) {
-      log(error);
-      return res.send('Challenge not found. Please start over.', 400, corsHeaders);
-    }
-
+    const challenge = await appwrite.getChallenge(body.challengeId);
     const credential = await appwrite.getCredential(challenge.userId);
-    if(!credential) {
-      return res.send('You do not have passkey yet. Please sign up.', 400, corsHeaders);
+
+    if (!credential) {
+      throw new Error('No credentials found for this user');
     }
 
-    let verification;
-    try {
-      const authenticator = JSON.parse(credential.credentials);
-      authenticator.credentialID = SimpleWebAuthnServerHelpers.isoUint8Array.fromHex(authenticator.credentialID);
-      authenticator.credentialPublicKey = SimpleWebAuthnServerHelpers.isoUint8Array.fromHex(authenticator.credentialPublicKey);
+    const credentialData = JSON.parse(credential.credentials);
 
-      verification = await SimpleWebAuthnServer.verifyAuthenticationResponse({
-        response: authentication,
-        expectedChallenge: challenge.token,
-        expectedOrigin: 'https://' + process.env.ALLOWED_HOSTNAME,
-        expectedRPID: process.env.ALLOWED_HOSTNAME,
-        authenticator
-      });
-    } catch (error) {
-      log(error);
-      log(error.message);
-      log(error.stack);
-      return res.send('Could not finish authentication process.', 400, corsHeaders);
+    const verification = await verifyAuthenticationResponse({
+      response: body.authentication,
+      expectedChallenge: challenge.token,
+      expectedOrigin: origin,
+      expectedRPID: rpID,
+      authenticator: {
+        credentialID: new Uint8Array(credentialData.id),
+        credentialPublicKey: new Uint8Array(credentialData.publicKey),
+        counter: credentialData.counter,
+      },
+    });
+
+    if (!verification.verified) {
+      throw new Error('Authentication verification failed');
     }
 
-    const { verified } = verification;
-
-    if (!verified) {
-      log(verification);
-      return res.send('Incorrect passkey.', 400, corsHeaders);
-    }
-
-    const token = await appwrite.createSessionToken(challenge.userId);
+    const sessionToken = await appwrite.createSessionToken(challenge.userId);
+    await appwrite.deleteChallenge(body.challengeId);
 
     return res.json({
-      secret: token.secret,
-      userId: challenge.userId
+      userId: challenge.userId,
+      secret: sessionToken.secret,
     }, 200, corsHeaders);
+  } catch (err) {
+    error('Authentication finish error: ' + err.message);
+    return res.json({ error: err.message }, 400, corsHeaders);
   }
-
-  return res.send('Not found.', 404, corsHeaders);
-};
+}
